@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -347,6 +348,7 @@ func (t *TelegramConnector) Send(ctx context.Context, request protocol.Request) 
 		return protocol.Event{}, fmt.Errorf("text cannot be empty")
 	}
 
+	format, _ := formatting.NormalizeFormat(request.Format) // already validated above
 	var lastEvent protocol.Event
 	for _, segment := range segments {
 		payload := tgSendMessageRequest{ChatID: chatID, Text: segment.Text, ParseMode: segment.ParseMode}
@@ -356,35 +358,17 @@ func (t *TelegramConnector) Send(ctx context.Context, request protocol.Request) 
 			}
 		}
 
-		body, marshalErr := json.Marshal(payload)
-		if marshalErr != nil {
-			return protocol.Event{}, marshalErr
+		sendResponse, err := t.postTelegramText(ctx, payload, format == formatting.FormatMarkdown)
+		if errors.Is(err, errTelegramMarkdownRejected) {
+			// Telegram rejected the first request before it sent anything.
+			// Retry this chunk once, keeping the chat and reply target.
+			if plain := formatting.StripHTML(payload.Text); plain != "" {
+				payload.Text, payload.ParseMode = plain, ""
+				sendResponse, err = t.postTelegramText(ctx, payload, false)
+			}
 		}
-
-		httpReq, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, t.baseURL+"/sendMessage", bytes.NewReader(body))
-		if reqErr != nil {
-			return protocol.Event{}, reqErr
-		}
-		httpReq.Header.Set("Content-Type", "application/json")
-
-		resp, doErr := t.httpClient.Do(httpReq)
-		if doErr != nil {
-			return protocol.Event{}, doErr
-		}
-
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			resp.Body.Close()
-			return protocol.Event{}, fmt.Errorf("telegram sendMessage failed: status %d", resp.StatusCode)
-		}
-
-		var sendResponse tgSendMessageResponse
-		decodeErr := json.NewDecoder(resp.Body).Decode(&sendResponse)
-		resp.Body.Close()
-		if decodeErr != nil {
-			return protocol.Event{}, decodeErr
-		}
-		if !sendResponse.OK {
-			return protocol.Event{}, fmt.Errorf("telegram sendMessage returned not ok")
+		if err != nil {
+			return protocol.Event{}, err
 		}
 
 		channel := strconv.FormatInt(sendResponse.Result.Chat.ID, 10)
@@ -408,13 +392,54 @@ func (t *TelegramConnector) Send(ctx context.Context, request protocol.Request) 
 			Target:    target,
 			Channel:   channel,
 			Thread:    thread,
-			Text:      segment.Text,
+			Text:      payload.Text,
 		}
 		t.publish(event)
 		lastEvent = event
 	}
 
 	return lastEvent, nil
+}
+
+var errTelegramMarkdownRejected = errors.New("telegram sendMessage rejected Markdown formatting")
+
+func (t *TelegramConnector) postTelegramText(ctx context.Context, payload tgSendMessageRequest, markdown bool) (tgSendMessageResponse, error) {
+	var result tgSendMessageResponse
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return result, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.baseURL+"/sendMessage", bytes.NewReader(body))
+	if err != nil {
+		return result, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := t.httpClient.Do(req)
+	if err != nil {
+		return result, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if markdown && payload.ParseMode == "HTML" && resp.StatusCode == http.StatusBadRequest {
+			var rejection struct {
+				ErrorCode   int    `json:"error_code"`
+				Description string `json:"description"`
+			}
+			if json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&rejection) == nil &&
+				rejection.ErrorCode == http.StatusBadRequest &&
+				strings.HasPrefix(strings.ToLower(rejection.Description), "bad request: can't parse entities") {
+				return result, errTelegramMarkdownRejected
+			}
+		}
+		return result, fmt.Errorf("telegram sendMessage failed: status %d", resp.StatusCode)
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return result, err
+	}
+	if !result.OK {
+		return result, fmt.Errorf("telegram sendMessage returned not ok")
+	}
+	return result, nil
 }
 
 // sendAttachments uploads each local file in request.Attach as its own
